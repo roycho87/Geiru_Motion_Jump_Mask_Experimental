@@ -107,10 +107,32 @@ def _robust_scores(sig, rel_floor):
     return z
 
 
-def detect_jumps(images, threshold=8.0, search_radius=8):
+def _decode_small(latent, vae):
+    """Decode a video latent and keep only the small grayscale analysis
+    frames. The full-resolution decode exists only inside this call and is
+    freed before returning, so nothing full size stays in ComfyUI's cache.
+    Returns (analysis frames [T,h,w], (T, H, W) of the full decode)."""
+    pixels = vae.decode(latent["samples"])
+    if pixels.ndim == 5:                       # [B, T, H, W, C] video batch
+        pixels = pixels.reshape(-1, *pixels.shape[-3:])
+    full = (pixels.shape[0], pixels.shape[1], pixels.shape[2])
+    g = _gray_small(pixels)
+    del pixels
+    _free()
+    return g, full
+
+
+def _free():
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def detect_jumps(images, threshold=8.0, search_radius=8, gray=None):
     """Returns (frame indices where a jump lands, z-scores per transition).
-    A jump at frame i means the motion from frame i-1 to frame i is sudden."""
-    g = _gray_small(images)
+    A jump at frame i means the motion from frame i-1 to frame i is sudden.
+    Pass gray (already-reduced analysis frames) to skip the reduction."""
+    g = _gray_small(images) if gray is None else gray
     if g.shape[0] < 3:
         return [], torch.zeros(max(0, g.shape[0] - 1))
     sig = _motion_signal(g, search_radius).cpu()
@@ -131,13 +153,17 @@ class MotionJumpMask:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "images": ("IMAGE", {"tooltip": "Decoded video frames. Mask size and frame count are taken from these."}),
                 "mask_frames": ("INT", {"default": 4, "min": 1, "max": 256,
                                         "tooltip": "How many frames to mask at each jump."}),
                 "placement": (["centered", "after", "before"], {"default": "centered",
                               "tooltip": "centered: frames on both sides of the jump. after: the jump frame and the ones following. before: the frames leading into it."}),
                 "threshold": ("FLOAT", {"default": 8.0, "min": 1.0, "max": 100.0, "step": 0.5,
                                         "tooltip": "How far a frame's motion must break from the surrounding smooth motion to count as a jump. Lower finds more jumps, higher only the strongest."}),
+            },
+            "optional": {
+                "latent": ("LATENT", {"tooltip": "Video latent to check. The node decodes it itself and keeps only small analysis frames, so no full-size decoded video stays in memory. Needs vae."}),
+                "vae": ("VAE", {"tooltip": "VAE for decoding latent."}),
+                "images": ("IMAGE", {"tooltip": "Or: already-decoded frames. Used only when no latent is connected."}),
             },
         }
 
@@ -146,12 +172,22 @@ class MotionJumpMask:
     FUNCTION = "run"
     CATEGORY = "mask/video"
     DESCRIPTION = ("Detects sudden motion jumps between frames (ignoring smooth motion) and outputs a pixel-space "
-                   "mask, white on the frames around each jump. Feed it to MVEx Mask To Latent Space.")
+                   "mask, white on the frames around each jump. Give it latent + vae (decodes internally, low memory) "
+                   "or decoded images. Feed the mask to MVEx Mask To Latent Space.")
 
-    def run(self, images, mask_frames, placement, threshold):
-        t, h, w = images.shape[0], images.shape[1], images.shape[2]
+    def run(self, mask_frames, placement, threshold, latent=None, vae=None, images=None):
         with torch.no_grad():
-            jumps, _ = detect_jumps(images, threshold)
+            if latent is not None:
+                if vae is None:
+                    raise ValueError("Motion Jump Mask: connect a vae to decode the latent")
+                gray, (t, h, w) = _decode_small(latent, vae)
+                jumps, _ = detect_jumps(None, threshold, gray=gray)
+                del gray
+            elif images is not None:
+                t, h, w = images.shape[0], images.shape[1], images.shape[2]
+                jumps, _ = detect_jumps(images, threshold)
+            else:
+                raise ValueError("Motion Jump Mask: connect latent + vae, or images")
         # Per-frame on/off, then broadcast to full size as a view: the mask
         # costs a few bytes per frame instead of frames x height x width floats.
         on = torch.zeros(t, dtype=torch.float32)
@@ -168,10 +204,8 @@ class MotionJumpMask:
         log.info("MotionJumpMask: %d frames, jumps at %s, masked frames %s", t, jumps, marked)
         print(f"[MotionJumpMask] jumps at frames {jumps}; masked {len(marked)} of {t} frames")
         # free the analysis tensors before handing back to ComfyUI
-        del images
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        del images, latent
+        _free()
         return (mask,)
 
 

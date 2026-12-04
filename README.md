@@ -2,7 +2,10 @@
 
 One node that finds sudden motion jumps in a video (stutters, skipped frames, judder), ignores smooth motion, and outputs a mask over the frames around each jump so you can resample just those frames in a second pass.
 
-**Images in, mask out.** Mask size and frame count come from the input frames.
+**Latent + VAE in (or images), mask out.** Mask size and frame count come from the decoded frames.
+
+- **latent + vae (recommended):** the node decodes the video itself, keeps only small 384-wide grayscale copies for analysis, and frees the full-size decode before it returns. Nothing full-size stays in ComfyUI's cache.
+- **images:** use already-decoded frames instead. This is used only when no latent is connected.
 
 ## Install
 
@@ -39,7 +42,7 @@ A `MASK` shaped `[frames, height, width]`, set to 1.0 on the masked frames (the 
 ## Resample workflow (MiniMax H3 / LTX-style AV latents)
 
 ```
-1st pass sampler -> Separate AV Latent -> VAE Decode -> Motion Jump Mask
+1st pass sampler -> Separate AV Latent -> Motion Jump Mask (latent + vae)
                                                        |
                                          MVEx Mask To Latent Space (vae, auto, temporal_method max)
                                                        |
