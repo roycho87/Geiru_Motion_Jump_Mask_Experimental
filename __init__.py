@@ -5,6 +5,7 @@ Feed the mask to drozbay's "MVEx Mask To Latent Space" (MaskVidExperiments)
 to reduce it to latent space for a second, masked resampling pass.
 """
 
+import gc
 import logging
 
 import torch
@@ -17,15 +18,23 @@ BLOCK = 16             # block size for block matching, in analysis pixels
 WINDOW = 12            # frames either side used to judge what "smooth" motion is
 
 
-def _gray_small(images):
-    """[T,H,W,C] 0..1 -> [T,h,w] grayscale at ANALYSIS_WIDTH."""
-    x = images[..., :3].float()
-    g = (x[..., 0] * 0.299 + x[..., 1] * 0.587 + x[..., 2] * 0.114)[:, None]
-    t, _, h, w = g.shape
-    if w > ANALYSIS_WIDTH:
-        nh = max(BLOCK * 2, round(h * ANALYSIS_WIDTH / w))
-        g = F.interpolate(g, size=(nh, ANALYSIS_WIDTH), mode="area")
-    return g[:, 0]
+def _gray_small(images, chunk=16):
+    """[T,H,W,C] 0..1 -> [T,h,w] grayscale at ANALYSIS_WIDTH.
+    Works a few frames at a time so no full-resolution copy of the whole
+    batch is ever made; only the small analysis frames are kept."""
+    t, h, w = images.shape[0], images.shape[1], images.shape[2]
+    nh = max(BLOCK * 2, round(h * ANALYSIS_WIDTH / w)) if w > ANALYSIS_WIDTH else h
+    nw = ANALYSIS_WIDTH if w > ANALYSIS_WIDTH else w
+    out = torch.empty((t, nh, nw), dtype=torch.float32)
+    for s in range(0, t, chunk):
+        x = images[s:s + chunk, ..., :3].float()
+        g = (x[..., 0] * 0.299 + x[..., 1] * 0.587 + x[..., 2] * 0.114)[:, None]
+        del x
+        if (nh, nw) != (h, w):
+            g = F.interpolate(g, size=(nh, nw), mode="area")
+        out[s:s + chunk] = g[:, 0].cpu()
+        del g
+    return out
 
 
 def _block_motion(g, radius, chunk=32):
@@ -142,8 +151,10 @@ class MotionJumpMask:
     def run(self, images, mask_frames, placement, threshold):
         t, h, w = images.shape[0], images.shape[1], images.shape[2]
         with torch.no_grad():
-            jumps, z = detect_jumps(images, threshold)
-        mask = torch.zeros((t, h, w), dtype=torch.float32)
+            jumps, _ = detect_jumps(images, threshold)
+        # Per-frame on/off, then broadcast to full size as a view: the mask
+        # costs a few bytes per frame instead of frames x height x width floats.
+        on = torch.zeros(t, dtype=torch.float32)
         for j in jumps:
             if placement == "after":
                 a = j
@@ -151,11 +162,16 @@ class MotionJumpMask:
                 a = j - mask_frames
             else:
                 a = j - mask_frames // 2
-            mask[max(0, a):min(t, a + mask_frames)] = 1.0
-        marked = [i for i in range(t) if mask[i, 0, 0] > 0]
-        log.info("MotionJumpMask: %d frames, jumps at %s, masked frames %s",
-                 t, jumps, marked)
+            on[max(0, a):min(t, a + mask_frames)] = 1.0
+        mask = on[:, None, None].expand(t, h, w)
+        marked = [i for i in range(t) if on[i] > 0]
+        log.info("MotionJumpMask: %d frames, jumps at %s, masked frames %s", t, jumps, marked)
         print(f"[MotionJumpMask] jumps at frames {jumps}; masked {len(marked)} of {t} frames")
+        # free the analysis tensors before handing back to ComfyUI
+        del images
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         return (mask,)
 
 
