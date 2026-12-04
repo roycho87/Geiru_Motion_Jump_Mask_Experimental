@@ -124,18 +124,6 @@ def _decode_small(latent, vae, keep=False):
     return g, full, None
 
 
-def _output_connected(prompt, unique_id, index):
-    """True if any node in the queued prompt reads output `index` of this node."""
-    if not prompt or unique_id is None:
-        return True                            # can't tell: keep, to be safe
-    uid = str(unique_id)
-    for node in prompt.values():
-        for v in (node.get("inputs") or {}).values():
-            if isinstance(v, list) and len(v) == 2 and str(v[0]) == uid and v[1] == index:
-                return True
-    return False
-
-
 def _free():
     gc.collect()
     if torch.cuda.is_available():
@@ -175,31 +163,26 @@ class MotionJumpMask:
                                         "tooltip": "How far a frame's motion must break from the surrounding smooth motion to count as a jump. Lower finds more jumps, higher only the strongest."}),
             },
             "optional": {
+                "keep_frames": ("BOOLEAN", {"default": False,
+                                            "tooltip": "On: the images output carries the decoded frames (e.g. to save the first pass). Off: images is a 1-pixel placeholder and no full-size video is kept in memory."}),
                 "latent": ("LATENT", {"tooltip": "Video latent to check. The node decodes it itself and keeps only small analysis frames, so no full-size decoded video stays in memory. Needs vae."}),
                 "vae": ("VAE", {"tooltip": "VAE for decoding latent."}),
                 "images": ("IMAGE", {"tooltip": "Or: already-decoded frames. Used only when no latent is connected."}),
             },
-            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("MASK", "IMAGE")
     RETURN_NAMES = ("mask", "images")
     OUTPUT_TOOLTIPS = ("Pixel-space mask, 1 on the frames around each jump.",
-                       "The decoded frames. Only kept when this output is connected; otherwise a 1-pixel placeholder so no full-size video stays in memory.")
+                       "The decoded frames when keep_frames is on; otherwise a 1-pixel placeholder so no full-size video stays in memory.")
     FUNCTION = "run"
     CATEGORY = "mask/video"
     DESCRIPTION = ("Detects sudden motion jumps between frames (ignoring smooth motion) and outputs a pixel-space "
                    "mask, white on the frames around each jump. Give it latent + vae (decodes internally, low memory) "
                    "or decoded images. Feed the mask to MVEx Mask To Latent Space.")
 
-    @classmethod
-    def IS_CHANGED(cls, prompt=None, unique_id=None, **kwargs):
-        # re-run when the images output gets connected or disconnected, so a
-        # cached placeholder is never handed to a node that wants the frames
-        return _output_connected(prompt, unique_id, 1)
-
-    def run(self, mask_frames, placement, threshold, latent=None, vae=None, images=None, prompt=None, unique_id=None):
-        keep = _output_connected(prompt, unique_id, 1)
+    def run(self, mask_frames, placement, threshold, keep_frames=False, latent=None, vae=None, images=None):
+        keep = bool(keep_frames)
         frames_out = None
         with torch.no_grad():
             if latent is not None:

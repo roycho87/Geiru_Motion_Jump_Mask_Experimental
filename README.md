@@ -25,6 +25,7 @@ No extra dependencies, only torch, which ComfyUI already has.
 | `mask_frames` | 4 | How many frames to mask at each jump. |
 | `placement` | centered | `centered`: frames on both sides of the jump. `after`: the jump frame and the frames after it. `before`: the frames leading into it. |
 | `threshold` | 8.0 | How far a frame's motion has to break from the smooth motion around it to count as a jump. Lower finds more jumps. |
+| `keep_frames` | off | Turn on to get the decoded frames on the `images` output. Leave off to save memory. |
 
 The console prints the frames it flagged, for example `[MotionJumpMask] jumps at frames [24, 48, 72, 96, 120]; masked 20 of 141 frames`.
 
@@ -38,7 +39,7 @@ The console prints the frames it flagged, for example `[MotionJumpMask] jumps at
 ## Outputs
 
 - **mask**: see below.
-- **images**: the decoded frames, for anyone who wants to keep them. The node only holds on to them when something is connected to this output. When nothing is connected it returns a 1-pixel placeholder, so no full-size video stays in memory. When the input is `images`, they pass straight through.
+- **images**: the decoded frames, for anyone who wants to keep them (for example to save the first pass as an MP4). Turn on `keep_frames` to get them. With it off (the default), this output is a 1-pixel placeholder so no full-size video stays in memory.
 
 ### mask
 
