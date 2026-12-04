@@ -107,19 +107,33 @@ def _robust_scores(sig, rel_floor):
     return z
 
 
-def _decode_small(latent, vae):
+def _decode_small(latent, vae, keep=False):
     """Decode a video latent and keep only the small grayscale analysis
-    frames. The full-resolution decode exists only inside this call and is
-    freed before returning, so nothing full size stays in ComfyUI's cache.
-    Returns (analysis frames [T,h,w], (T, H, W) of the full decode)."""
+    frames. Unless keep is set, the full-resolution decode exists only inside
+    this call and is freed before returning, so nothing full size stays in
+    ComfyUI's cache. Returns (analysis frames [T,h,w], (T, H, W), pixels or None)."""
     pixels = vae.decode(latent["samples"])
     if pixels.ndim == 5:                       # [B, T, H, W, C] video batch
         pixels = pixels.reshape(-1, *pixels.shape[-3:])
     full = (pixels.shape[0], pixels.shape[1], pixels.shape[2])
     g = _gray_small(pixels)
+    if keep:
+        return g, full, pixels
     del pixels
     _free()
-    return g, full
+    return g, full, None
+
+
+def _output_connected(prompt, unique_id, index):
+    """True if any node in the queued prompt reads output `index` of this node."""
+    if not prompt or unique_id is None:
+        return True                            # can't tell: keep, to be safe
+    uid = str(unique_id)
+    for node in prompt.values():
+        for v in (node.get("inputs") or {}).values():
+            if isinstance(v, list) and len(v) == 2 and str(v[0]) == uid and v[1] == index:
+                return True
+    return False
 
 
 def _free():
@@ -165,27 +179,39 @@ class MotionJumpMask:
                 "vae": ("VAE", {"tooltip": "VAE for decoding latent."}),
                 "images": ("IMAGE", {"tooltip": "Or: already-decoded frames. Used only when no latent is connected."}),
             },
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
 
-    RETURN_TYPES = ("MASK",)
-    RETURN_NAMES = ("mask",)
+    RETURN_TYPES = ("MASK", "IMAGE")
+    RETURN_NAMES = ("mask", "images")
+    OUTPUT_TOOLTIPS = ("Pixel-space mask, 1 on the frames around each jump.",
+                       "The decoded frames. Only kept when this output is connected; otherwise a 1-pixel placeholder so no full-size video stays in memory.")
     FUNCTION = "run"
     CATEGORY = "mask/video"
     DESCRIPTION = ("Detects sudden motion jumps between frames (ignoring smooth motion) and outputs a pixel-space "
                    "mask, white on the frames around each jump. Give it latent + vae (decodes internally, low memory) "
                    "or decoded images. Feed the mask to MVEx Mask To Latent Space.")
 
-    def run(self, mask_frames, placement, threshold, latent=None, vae=None, images=None):
+    @classmethod
+    def IS_CHANGED(cls, prompt=None, unique_id=None, **kwargs):
+        # re-run when the images output gets connected or disconnected, so a
+        # cached placeholder is never handed to a node that wants the frames
+        return _output_connected(prompt, unique_id, 1)
+
+    def run(self, mask_frames, placement, threshold, latent=None, vae=None, images=None, prompt=None, unique_id=None):
+        keep = _output_connected(prompt, unique_id, 1)
+        frames_out = None
         with torch.no_grad():
             if latent is not None:
                 if vae is None:
                     raise ValueError("Motion Jump Mask: connect a vae to decode the latent")
-                gray, (t, h, w) = _decode_small(latent, vae)
+                gray, (t, h, w), frames_out = _decode_small(latent, vae, keep)
                 jumps, _ = detect_jumps(None, threshold, gray=gray)
                 del gray
             elif images is not None:
                 t, h, w = images.shape[0], images.shape[1], images.shape[2]
                 jumps, _ = detect_jumps(images, threshold)
+                frames_out = images if keep else None
             else:
                 raise ValueError("Motion Jump Mask: connect latent + vae, or images")
         # Per-frame on/off, then broadcast to full size as a view: the mask
@@ -204,9 +230,11 @@ class MotionJumpMask:
         log.info("MotionJumpMask: %d frames, jumps at %s, masked frames %s", t, jumps, marked)
         print(f"[MotionJumpMask] jumps at frames {jumps}; masked {len(marked)} of {t} frames")
         # free the analysis tensors before handing back to ComfyUI
+        if frames_out is None:
+            frames_out = torch.zeros((1, 1, 1, 3), dtype=torch.float32)
         del images, latent
         _free()
-        return (mask,)
+        return (mask, frames_out)
 
 
 NODE_CLASS_MAPPINGS = {"MotionJumpMask": MotionJumpMask}

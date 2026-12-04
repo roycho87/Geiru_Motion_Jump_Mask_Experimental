@@ -35,7 +35,12 @@ The console prints the frames it flagged, for example `[MotionJumpMask] jumps at
 3. Each frame's motion field is compared with the median motion of the 12 frames on either side, and scaled by how fast things are moving locally.
 4. A robust z-score against that window marks spikes. Pans, zooms and steady movement match their neighbours and score low. Skips, stutters and lurches spike. Only the peak of each spike counts, so a jump that disturbs the next frame too is flagged once.
 
-## Output
+## Outputs
+
+- **mask**: see below.
+- **images**: the decoded frames, for anyone who wants to keep them. The node only holds on to them when something is connected to this output. When nothing is connected it returns a 1-pixel placeholder, so no full-size video stays in memory. When the input is `images`, they pass straight through.
+
+### mask
 
 A `MASK` shaped `[frames, height, width]`, set to 1.0 on the masked frames (the whole frame) and 0.0 everywhere else. It is a **pixel-space** mask.
 
