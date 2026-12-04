@@ -15,6 +15,9 @@ log = logging.getLogger("MotionJumpMask")
 
 ANALYSIS_WIDTH = 384   # frames are analysed at this width; full size is kept for the mask
 BLOCK = 16             # block size for block matching, in analysis pixels
+ABS_FLOOR = 0.03       # smallest spread of the score treated as noise
+EDGE = 3               # transitions at each end that are never flagged
+MIN_MOVING_BLOCKS = 4  # blocks that must move before a step is judged
 WINDOW = 12            # frames either side used to judge what "smooth" motion is
 
 
@@ -74,21 +77,23 @@ def _neighbours(n, t):
 
 def _motion_signal(g, radius):
     """Per transition: how far this step's motion field departs from the
-    motion the surrounding frames agree on. Smooth motion (pans, zooms, steady
-    movement) matches its neighbours and scores low; a skip, stutter or
-    sudden lurch does not."""
+    motion the surrounding frames agree on, measured only where things move
+    (so a small subject on a still background is not drowned out), relative
+    to how fast those parts move."""
     v = _block_motion(g, radius)                  # [N,2,hb,wb], N = T-1
     n = v.shape[0]
-    mag = v.norm(dim=1).mean((1, 2))
     dev = torch.zeros(n)
     for t in range(n):
         nb = _neighbours(n, t)
         if not nb:
             continue
         ref = v[nb].median(0).values
-        # relative to how fast things are moving locally, so fast smooth
-        # motion is not mistaken for a jump; floor keeps static shots stable
-        dev[t] = (v[t] - ref).norm(dim=0).mean() / max(float(mag[nb].median()), 0.5)
+        moving = (v[t].norm(dim=0) >= 1) | (ref.norm(dim=0) >= 1)
+        if int(moving.sum()) < MIN_MOVING_BLOCKS:
+            continue                                # nothing is moving here
+        d = (v[t] - ref).norm(dim=0)[moving]
+        speed = ref.norm(dim=0)[moving].median()
+        dev[t] = d.mean() / max(float(speed), 1.0)
     return dev
 
 
@@ -103,7 +108,7 @@ def _robust_scores(sig, rel_floor):
         s = sig[nb]
         med = s.median()
         mad = (s - med).abs().median() * 1.4826
-        z[t] = (sig[t] - med) / torch.clamp(mad, min=max(float(med) * rel_floor, 1e-4))
+        z[t] = (sig[t] - med) / torch.clamp(mad, min=max(float(med) * rel_floor, ABS_FLOOR))
     return z
 
 
@@ -130,7 +135,7 @@ def _free():
         torch.cuda.empty_cache()
 
 
-def detect_jumps(images, threshold=8.0, search_radius=8, gray=None):
+def detect_jumps(images, threshold=12.0, search_radius=8, gray=None):
     """Returns (frame indices where a jump lands, z-scores per transition).
     A jump at frame i means the motion from frame i-1 to frame i is sudden.
     Pass gray (already-reduced analysis frames) to skip the reduction."""
@@ -142,7 +147,8 @@ def detect_jumps(images, threshold=8.0, search_radius=8, gray=None):
     # keep peaks only: a jump often disturbs the next transition too
     jumps = []
     for t in range(z.shape[0]):
-        if z[t] < threshold:
+        # need EDGE transitions on both sides to judge what smooth motion is
+        if z[t] < threshold or t < EDGE or t >= z.shape[0] - EDGE:
             continue
         lo, hi = max(0, t - 2), min(z.shape[0], t + 3)
         if lo + int(z[lo:hi].argmax()) == t:
@@ -159,7 +165,7 @@ class MotionJumpMask:
                                         "tooltip": "How many frames to mask at each jump."}),
                 "placement": (["centered", "after", "before"], {"default": "centered",
                               "tooltip": "centered: frames on both sides of the jump. after: the jump frame and the ones following. before: the frames leading into it."}),
-                "threshold": ("FLOAT", {"default": 8.0, "min": 1.0, "max": 100.0, "step": 0.5,
+                "threshold": ("FLOAT", {"default": 12.0, "min": 1.0, "max": 100.0, "step": 0.5,
                                         "tooltip": "How far a frame's motion must break from the surrounding smooth motion to count as a jump. Lower finds more jumps, higher only the strongest."}),
             },
             "optional": {
