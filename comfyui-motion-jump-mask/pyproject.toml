@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-motion-jump-mask"
+description = "Detects sudden motion jumps between video frames (ignoring smooth motion) and outputs a pixel-space mask over them for a masked second-pass resample."
+version = "1.0.0"
+license = { text = "GPL-3.0-or-later" }
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/roycho87/comfyui-motion-jump-mask"
+
+[tool.comfy]
+PublisherId = "roycho87"
+DisplayName = "Motion Jump Mask"
+Icon = ""
