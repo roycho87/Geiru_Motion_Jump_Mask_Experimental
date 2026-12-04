@@ -15,6 +15,9 @@ log = logging.getLogger("MotionJumpMask")
 
 ANALYSIS_WIDTH = 384   # frames are analysed at this width; full size is kept for the mask
 BLOCK = 16             # block size for block matching, in analysis pixels
+ABS_FLOOR = 0.03       # smallest spread of the score treated as noise
+EDGE = 3               # transitions at each end that are never flagged
+MIN_MOVING_BLOCKS = 4  # blocks that must move before a step is judged
 WINDOW = 12            # frames either side used to judge what "smooth" motion is
 
 
@@ -74,21 +77,23 @@ def _neighbours(n, t):
 
 def _motion_signal(g, radius):
     """Per transition: how far this step's motion field departs from the
-    motion the surrounding frames agree on. Smooth motion (pans, zooms, steady
-    movement) matches its neighbours and scores low; a skip, stutter or
-    sudden lurch does not."""
+    motion the surrounding frames agree on, measured only where things move
+    (so a small subject on a still background is not drowned out), relative
+    to how fast those parts move."""
     v = _block_motion(g, radius)                  # [N,2,hb,wb], N = T-1
     n = v.shape[0]
-    mag = v.norm(dim=1).mean((1, 2))
     dev = torch.zeros(n)
     for t in range(n):
         nb = _neighbours(n, t)
         if not nb:
             continue
         ref = v[nb].median(0).values
-        # relative to how fast things are moving locally, so fast smooth
-        # motion is not mistaken for a jump; floor keeps static shots stable
-        dev[t] = (v[t] - ref).norm(dim=0).mean() / max(float(mag[nb].median()), 0.5)
+        moving = (v[t].norm(dim=0) >= 1) | (ref.norm(dim=0) >= 1)
+        if int(moving.sum()) < MIN_MOVING_BLOCKS:
+            continue                                # nothing is moving here
+        d = (v[t] - ref).norm(dim=0)[moving]
+        speed = ref.norm(dim=0)[moving].median()
+        dev[t] = d.mean() / max(float(speed), 1.0)
     return dev
 
 
@@ -103,7 +108,7 @@ def _robust_scores(sig, rel_floor):
         s = sig[nb]
         med = s.median()
         mad = (s - med).abs().median() * 1.4826
-        z[t] = (sig[t] - med) / torch.clamp(mad, min=max(float(med) * rel_floor, 1e-4))
+        z[t] = (sig[t] - med) / torch.clamp(mad, min=max(float(med) * rel_floor, ABS_FLOOR))
     return z
 
 
@@ -124,25 +129,13 @@ def _decode_small(latent, vae, keep=False):
     return g, full, None
 
 
-def _output_connected(prompt, unique_id, index):
-    """True if any node in the queued prompt reads output `index` of this node."""
-    if not prompt or unique_id is None:
-        return True                            # can't tell: keep, to be safe
-    uid = str(unique_id)
-    for node in prompt.values():
-        for v in (node.get("inputs") or {}).values():
-            if isinstance(v, list) and len(v) == 2 and str(v[0]) == uid and v[1] == index:
-                return True
-    return False
-
-
 def _free():
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
 
-def detect_jumps(images, threshold=8.0, search_radius=8, gray=None):
+def detect_jumps(images, threshold=12.0, search_radius=8, gray=None):
     """Returns (frame indices where a jump lands, z-scores per transition).
     A jump at frame i means the motion from frame i-1 to frame i is sudden.
     Pass gray (already-reduced analysis frames) to skip the reduction."""
@@ -154,7 +147,8 @@ def detect_jumps(images, threshold=8.0, search_radius=8, gray=None):
     # keep peaks only: a jump often disturbs the next transition too
     jumps = []
     for t in range(z.shape[0]):
-        if z[t] < threshold:
+        # need EDGE transitions on both sides to judge what smooth motion is
+        if z[t] < threshold or t < EDGE or t >= z.shape[0] - EDGE:
             continue
         lo, hi = max(0, t - 2), min(z.shape[0], t + 3)
         if lo + int(z[lo:hi].argmax()) == t:
@@ -171,35 +165,30 @@ class MotionJumpMask:
                                         "tooltip": "How many frames to mask at each jump."}),
                 "placement": (["centered", "after", "before"], {"default": "centered",
                               "tooltip": "centered: frames on both sides of the jump. after: the jump frame and the ones following. before: the frames leading into it."}),
-                "threshold": ("FLOAT", {"default": 8.0, "min": 1.0, "max": 100.0, "step": 0.5,
+                "threshold": ("FLOAT", {"default": 12.0, "min": 1.0, "max": 100.0, "step": 0.5,
                                         "tooltip": "How far a frame's motion must break from the surrounding smooth motion to count as a jump. Lower finds more jumps, higher only the strongest."}),
             },
             "optional": {
+                "keep_frames": ("BOOLEAN", {"default": False,
+                                            "tooltip": "On: the images output carries the decoded frames (e.g. to save the first pass). Off: images is a 1-pixel placeholder and no full-size video is kept in memory."}),
                 "latent": ("LATENT", {"tooltip": "Video latent to check. The node decodes it itself and keeps only small analysis frames, so no full-size decoded video stays in memory. Needs vae."}),
                 "vae": ("VAE", {"tooltip": "VAE for decoding latent."}),
                 "images": ("IMAGE", {"tooltip": "Or: already-decoded frames. Used only when no latent is connected."}),
             },
-            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("MASK", "IMAGE")
     RETURN_NAMES = ("mask", "images")
     OUTPUT_TOOLTIPS = ("Pixel-space mask, 1 on the frames around each jump.",
-                       "The decoded frames. Only kept when this output is connected; otherwise a 1-pixel placeholder so no full-size video stays in memory.")
+                       "The decoded frames when keep_frames is on; otherwise a 1-pixel placeholder so no full-size video stays in memory.")
     FUNCTION = "run"
     CATEGORY = "mask/video"
     DESCRIPTION = ("Detects sudden motion jumps between frames (ignoring smooth motion) and outputs a pixel-space "
                    "mask, white on the frames around each jump. Give it latent + vae (decodes internally, low memory) "
                    "or decoded images. Feed the mask to MVEx Mask To Latent Space.")
 
-    @classmethod
-    def IS_CHANGED(cls, prompt=None, unique_id=None, **kwargs):
-        # re-run when the images output gets connected or disconnected, so a
-        # cached placeholder is never handed to a node that wants the frames
-        return _output_connected(prompt, unique_id, 1)
-
-    def run(self, mask_frames, placement, threshold, latent=None, vae=None, images=None, prompt=None, unique_id=None):
-        keep = _output_connected(prompt, unique_id, 1)
+    def run(self, mask_frames, placement, threshold, keep_frames=False, latent=None, vae=None, images=None):
+        keep = bool(keep_frames)
         frames_out = None
         with torch.no_grad():
             if latent is not None:
